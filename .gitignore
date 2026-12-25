@@ -1,0 +1,19 @@
+# Build & Release artifacts
+build/
+dist/
+*.app
+*.dmg
+*.zip
+
+# macOS metadata
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Logs & temp caches
+*.log
+*.tmp
+__pycache__/
+*.pyc
+.swiftpm/

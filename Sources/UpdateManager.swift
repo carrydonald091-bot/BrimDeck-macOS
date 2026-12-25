@@ -216,8 +216,13 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
                     if userInitiated { self.stage = .upToDate }
                     return
                 }
-                guard http.statusCode == 200, let data = data else {
-                    if userInitiated { self.stage = .failed("GitHub API 返回 HTTP \(http.statusCode)") }
+                if http.statusCode == 403 || http.statusCode == 429 || http.statusCode != 200 {
+                    // Fallback to cookie-less web redirect (immune to api.github.com 60/hr IP rate limit)
+                    self.checkViaWebRedirectFallback(userInitiated: userInitiated)
+                    return
+                }
+                guard let data = data else {
+                    self.checkViaWebRedirectFallback(userInitiated: userInitiated)
                     return
                 }
                 guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -271,6 +276,71 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
                     htmlURL: htmlURL
                 )
 
+                if Self.isNewerVersion(ver, than: self.effectiveVersion) {
+                    if !userInitiated && self.skippedVersion == ver {
+                        return
+                    }
+                    self.stage = .available(rel)
+                    self.onReleaseAvailable?(rel)
+                } else {
+                    self.stage = .upToDate
+                }
+            }
+        }.resume()
+    }
+
+    private func checkViaWebRedirectFallback(userInitiated: Bool) {
+        var req = URLRequest(url: Self.releasesWebURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10.0)
+        req.httpMethod = "GET"
+        req.httpShouldHandleCookies = false
+        req.setValue("BrimDeck-macOS/\(effectiveVersion)", forHTTPHeaderField: "User-Agent")
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        let session = URLSession(configuration: cfg)
+
+        session.dataTask(with: req) { [weak self] _, response, error in
+            defer { session.finishTasksAndInvalidate() }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.lastCheckedAt = Date()
+                if let error = error {
+                    if userInitiated {
+                        self.stage = .failed("检查更新失败：\(error.localizedDescription)")
+                    }
+                    return
+                }
+                guard let finalURL = response?.url else {
+                    if userInitiated { self.stage = .failed("无法解析 GitHub Releases 地址") }
+                    return
+                }
+                let path = finalURL.path
+                guard let range = path.range(of: "/releases/tag/") else {
+                    if userInitiated { self.stage = .upToDate }
+                    return
+                }
+                let tag = String(path[range.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                guard !tag.isEmpty else {
+                    if userInitiated { self.stage = .upToDate }
+                    return
+                }
+                let ver = Self.normalizeVersion(tag)
+                let assetName = "BrimDeck-macOS-\(tag)-Universal.zip"
+                let zipURL = URL(string: "https://github.com/\(Self.repoOwner)/\(Self.repoName)/releases/download/\(tag)/\(assetName)")
+                let shaURL = URL(string: "https://github.com/\(Self.repoOwner)/\(Self.repoName)/releases/download/\(tag)/SHA256SUMS.txt")
+                let rel = UpdateRelease(
+                    version: ver,
+                    tagName: tag,
+                    title: "BrimDeck macOS \(tag)",
+                    notes: "",
+                    publishedAt: "",
+                    zipURL: zipURL,
+                    zipAssetName: assetName,
+                    zipSize: 0,
+                    sha256AssetURL: shaURL,
+                    htmlURL: finalURL
+                )
                 if Self.isNewerVersion(ver, than: self.effectiveVersion) {
                     if !userInitiated && self.skippedVersion == ver {
                         return
